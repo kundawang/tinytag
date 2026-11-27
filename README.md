@@ -28,7 +28,7 @@ python3 -m pip install tinytag
   * Supported formats:
     * ID3 v1, v1.1, v2.2, v2.3, v2.4
     * MP3 / MP2 / MP1
-    * MP4 (MPEG-4 Audio / AAC / ALAC)
+    * MP4 (MPEG-4 Audio / AAC / ALAC / Opus)
     * WAVE / WAV
     * OGG (FLAC / Opus / Speex / Vorbis)
     * FLAC
@@ -190,6 +190,7 @@ value provided by the format is used.
     audio/mp4
     audio/mp4; codecs="alac"
     audio/mp4; codecs="mp4a.oo[.A]"  # E.g. "mp4a.40.2" for AAC-LC
+    audio/mp4; codecs="opus"  # Opus audio, see RFC 9559
 
     # MP3 / MP2 / MP1
     audio/mpeg

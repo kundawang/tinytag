@@ -527,6 +527,14 @@ class _MP4(TinyTag):
         'mp4a.40.37',  # SLS
         'mp4a.40.38',  # SLS non-core
     }
+    _OPUS_OUTPUT_SAMPLERATE = 48000
+    _OPUS_D_OPS_MIN_SIZE = 11
+    _OPUS_D_OPS_VERSION = 0
+    # The dOps box stores multi-byte fields as little-endian per RFC 9559,
+    # but some muxers (e.g. ffmpeg 8.x) incorrectly write them big-endian.
+    _OPUS_D_OPS_MAX_INPUT_SAMPLE_RATE = 192000
+    # Pre-skip is at most 80 ms (3840 samples at 48 kHz) per RFC 9559.
+    _OPUS_MAX_PRE_SKIP = 3840
     _VERSIONED_ATOMS = {b'meta', b'stsd'}  # those have an extra 4 byte header
     _FLAGGED_ATOMS = {b'stsd'}  # these also have an extra 4 byte header
     _ILST_PATH = [b'ftyp', b'moov', b'udta', b'meta', b'ilst']
@@ -561,7 +569,8 @@ class _MP4(TinyTag):
                     b'mvhd': _MP4._parse_mvhd,
                     b'trak': {b'mdia': {b"minf": {b"stbl": {b"stsd": {
                         b'mp4a': _MP4._parse_mp4a,
-                        b'alac': _MP4._parse_alac
+                        b'alac': _MP4._parse_alac,
+                        b'Opus': _MP4._parse_opus,
                     }}}}}
                 }
             }
@@ -890,6 +899,121 @@ class _MP4(TinyTag):
             yield 'bitrate', avg_br / 1000
         if samplerate:
             yield 'samplerate', samplerate
+
+    @classmethod
+    def _find_child_atom(cls, data: bytes, atom_type: bytes,
+                         min_payload_size: int = 0) -> bytes | None:
+        # Children normally start after the 28 byte AudioSampleEntry
+        # header (8 byte box header + 20 byte AudioSampleEntry fields).
+        # Some muxers (e.g. ffmpeg for Opus sample entries) place the
+        # first child six bytes later, so scan for a plausible box
+        # header instead of trusting a fixed offset.
+        offset = 28
+        while offset + 8 <= len(data):
+            atom_size = unpack_from('>I', data, offset)[0]
+            if atom_size >= 8 and offset + atom_size <= len(data):
+                if (data[offset + 4:offset + 8] == atom_type
+                        and atom_size - 8 >= min_payload_size):
+                    return data[offset + 8:offset + atom_size]
+                offset += atom_size
+            else:
+                offset += 1
+        return None
+
+    @classmethod
+    def _parse_opus(
+        cls, data: bytes
+    ) -> Iterator[tuple[str, str | int | float | bool]]:
+        # Opus in ISO BMFF: RFC 9559, section 6 ('Opus' sample entry and
+        # the OpusSpecificBox / 'dOps' box). All Opus streams are decoded
+        # and presented at 48 kHz; the dOps input sample rate only
+        # describes the rate of the original source material.
+        yield 'codec', 'opus'
+        yield 'is_lossless', False
+        yield 'samplerate', cls._OPUS_OUTPUT_SAMPLERATE
+
+        dops = cls._find_child_atom(
+            data, b'dOps', cls._OPUS_D_OPS_MIN_SIZE)
+        if dops is None:
+            # Truncated or missing dOps box: fall back to the channel
+            # count of the sample entry. The standard AudioSampleEntry
+            # stores it at offset 16, while ffmpeg's Opus entries use a
+            # non-standard layout with the channel count at offset 24.
+            channels = 0
+            if len(data) >= 18:
+                channels = unpack_from('>H', data, 16)[0]
+            if channels == 0 and len(data) >= 26:
+                channels = unpack_from('>H', data, 24)[0]
+            if 0 < channels <= 255:
+                yield 'channels', channels
+            return
+        if dops[0] != cls._OPUS_D_OPS_VERSION:
+            # Unknown dOps version, do not make assumptions about layout.
+            return
+
+        # Detect the byte order of the multi-byte fields. RFC 9559
+        # mandates little-endian, but ffmpeg 8.x writes them big-endian.
+        # The input sample rate is the strongest indicator; if neither
+        # interpretation looks plausible, the pre-skip value (which stays
+        # well below the 80 ms / 3840 sample bound in practice) is used.
+        input_sr_le = unpack_from('<I', dops, 4)[0]
+        input_sr_be = unpack_from('>I', dops, 4)[0]
+        pre_skip_le = unpack_from('<H', dops, 2)[0]
+        pre_skip_be = unpack_from('>H', dops, 2)[0]
+        if 0 < input_sr_le <= cls._OPUS_D_OPS_MAX_INPUT_SAMPLE_RATE:
+            little_endian = True
+            input_samplerate = input_sr_le
+        elif 0 < input_sr_be <= cls._OPUS_D_OPS_MAX_INPUT_SAMPLE_RATE:
+            little_endian = False
+            input_samplerate = input_sr_be
+        elif pre_skip_le <= cls._OPUS_MAX_PRE_SKIP:
+            little_endian = True
+            input_samplerate = 0
+        elif pre_skip_be <= cls._OPUS_MAX_PRE_SKIP:
+            little_endian = False
+            input_samplerate = 0
+        else:
+            little_endian = True
+            input_samplerate = 0
+        unpack_fmt = '<' if little_endian else '>'
+
+        output_channels = dops[1]
+        pre_skip, = unpack_from(unpack_fmt + 'H', dops, 2)
+        output_gain, = unpack_from(unpack_fmt + 'H', dops, 8)
+        channel_mapping_family = dops[10]
+
+        if 0 < output_channels <= 255:
+            yield 'channels', output_channels
+        if pre_skip:
+            # Number of 48 kHz samples removed from the start. The same
+            # value is typically applied through an edit list ('elst').
+            yield 'other.opus_pre_skip', pre_skip
+        yield 'other.opus_channel_mapping_family', channel_mapping_family
+        yield 'other.opus_output_gain', output_gain
+        if input_samplerate:
+            yield 'other.opus_input_sample_rate', input_samplerate
+
+        if channel_mapping_family != 0 and len(dops) >= 13:
+            stream_count = dops[11]
+            coupled_count = dops[12]
+            mapping_end = 13 + output_channels
+            if (0 < output_channels <= 255
+                    and coupled_count <= stream_count <= output_channels
+                    and mapping_end <= len(dops)):
+                channel_mapping = list(dops[13:mapping_end])
+                yield 'other.opus_stream_count', stream_count
+                yield 'other.opus_coupled_count', coupled_count
+                yield (
+                    'other.opus_channel_mapping',
+                    ' '.join(str(value) for value in channel_mapping)
+                )
+
+        btrt = cls._find_child_atom(data, b'btrt')
+        if btrt is not None and len(btrt) >= 12:
+            # Bitrate box: buffer size DB, max bitrate, avg bitrate (BE).
+            avg_bitrate = unpack_from('>I', btrt, 8)[0]
+            if avg_bitrate > 0:
+                yield 'bitrate', avg_bitrate / 1000  # kbit/s
 
     @classmethod
     def _parse_mvhd(cls, data: bytes) -> Iterator[tuple[str, float]]:

@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: MIT
 
 # pylint: disable=missing-class-docstring,missing-function-docstring
-# pylint: disable=missing-module-docstring
+# pylint: disable=missing-module-docstring,protected-access
 # pyright: reportPrivateUsage=false
 
 from __future__ import annotations
 
 import os.path
+import struct
 
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
@@ -2649,6 +2650,41 @@ TEST_FILES: dict[str, ExpectedTag] = dict([
         'is_lossless': True,
         'filesize': 1124,
     }),
+    ('opus_in_mp4.m4a', {
+        'other': OtherFields({
+            'encoded_by': ['Lavf62.3.100'],
+            'opus_channel_mapping_family': ['0'],
+            'opus_input_sample_rate': ['48000'],
+            'opus_output_gain': ['0'],
+            'opus_pre_skip': ['312'],
+        }),
+        'mime_type': 'audio/mp4; codecs="opus"',
+        'is_lossless': False,
+        'artist': 'TinyTag',
+        'title': 'Opus Test',
+        'album': 'MP4 Opus Suite',
+        'filesize': 11558,
+        'samplerate': 48000,
+        'duration': 1.0,
+        'channels': 2,
+        'bitrate': 83.083,
+    }),
+    ('opus_in_mp4_bad_dops.m4a', {
+        # Truncated dOps box: properties fall back to the sample entry,
+        # the atom structure itself stays consistent.
+        'other': OtherFields({
+            'encoded_by': ['Lavf62.3.100'],
+        }),
+        'mime_type': 'audio/mp4; codecs="opus"',
+        'is_lossless': False,
+        'artist': 'TinyTag',
+        'title': 'Opus Test',
+        'album': 'MP4 Opus Suite',
+        'filesize': 11549,
+        'samplerate': 48000,
+        'duration': 1.0,
+        'channels': 2,
+    }),
     ('test-tagged.aiff', {
         'other': OtherFields(),
         'mime_type': 'audio/aiff; codecs="NONE"',
@@ -3322,6 +3358,15 @@ class TestAll(TestCase):
                     key: val for key, val in expected.items()
                     if key not in excluded_attrs
                 }
+                if 'other' in filtered_expected:
+                    # Audio-property fields inside 'other' (e.g. Opus dOps
+                    # values) are only populated when duration parsing is on.
+                    expected_other = filtered_expected['other']
+                    if isinstance(expected_other, OtherFields):
+                        filtered_expected['other'] = OtherFields({
+                            key: val for key, val in expected_other.items()
+                            if not key.startswith('opus_')
+                        })
                 if 'mime_type' in filtered_expected:
                     filtered_expected['mime_type'] = (
                         str(filtered_expected['mime_type'])
@@ -3626,3 +3671,75 @@ class TestAll(TestCase):
             "\\x00\\x01\\x01\\x00\\x00\\x02\\xa0lcm..', "
             "mime_type='image/jpeg', description='some image ë')]}"
         )
+
+    @staticmethod
+    def _make_opus_sample_entry(dops_payload: bytes,
+                                channels: int = 2) -> bytes:
+        # 28 byte AudioSampleEntry header, then the dOps child box.
+        entry = bytearray(28)
+        entry[4:8] = b'Opus'
+        struct.pack_into('>H', entry, 24, channels)
+        entry += struct.pack('>I', 8 + len(dops_payload)) + b'dOps'
+        entry += dops_payload
+        struct.pack_into('>I', entry, 0, len(entry))
+        return bytes(entry)
+
+    def test_mp4_opus_dops_little_endian(self) -> None:
+        # RFC 9559 compliant layout: multi-byte fields are little-endian.
+        dops = struct.pack(
+            '<BBHIHB', 0, 2, 312, 48000, 0, 0
+        )
+        fields = dict(_MP4._parse_opus(self._make_opus_sample_entry(dops)))
+        self.assertEqual(fields['codec'], 'opus')
+        self.assertEqual(fields['samplerate'], 48000)
+        self.assertEqual(fields['channels'], 2)
+        self.assertEqual(fields['other.opus_pre_skip'], 312)
+        self.assertEqual(fields['other.opus_input_sample_rate'], 48000)
+        self.assertEqual(fields['other.opus_channel_mapping_family'], 0)
+        self.assertEqual(fields['other.opus_output_gain'], 0)
+
+    def test_mp4_opus_dops_big_endian(self) -> None:
+        # ffmpeg 8.x incorrectly writes multi-byte fields big-endian.
+        dops = struct.pack(
+            '>BBHIHB', 0, 2, 312, 48000, 0, 0
+        )
+        fields = dict(_MP4._parse_opus(self._make_opus_sample_entry(dops)))
+        self.assertEqual(fields['other.opus_pre_skip'], 312)
+        self.assertEqual(fields['other.opus_input_sample_rate'], 48000)
+
+    def test_mp4_opus_channel_mapping_family_one(self) -> None:
+        dops = struct.pack(
+            '>BBHIHBBB', 0, 6, 312, 48000, 0, 1, 4, 2
+        ) + bytes((0, 4, 1, 2, 3, 5))
+        fields = dict(_MP4._parse_opus(
+            self._make_opus_sample_entry(dops, channels=6)))
+        self.assertEqual(fields['channels'], 6)
+        self.assertEqual(fields['other.opus_channel_mapping_family'], 1)
+        self.assertEqual(fields['other.opus_stream_count'], 4)
+        self.assertEqual(fields['other.opus_coupled_count'], 2)
+        self.assertEqual(
+            fields['other.opus_channel_mapping'], '0 4 1 2 3 5')
+
+    def test_mp4_opus_truncated_dops_falls_back(self) -> None:
+        entry = self._make_opus_sample_entry(b'\x00\x02', channels=2)
+        fields = dict(_MP4._parse_opus(entry))
+        self.assertEqual(fields['codec'], 'opus')
+        self.assertEqual(fields['samplerate'], 48000)
+        self.assertEqual(fields['channels'], 2)
+        self.assertNotIn('other.opus_pre_skip', fields)
+
+    def test_mp4_opus_unknown_dops_version(self) -> None:
+        dops = struct.pack('>BBHIHB', 99, 2, 312, 48000, 0, 0)
+        fields = dict(_MP4._parse_opus(self._make_opus_sample_entry(dops)))
+        self.assertEqual(fields['codec'], 'opus')
+        self.assertEqual(fields['samplerate'], 48000)
+        self.assertNotIn('channels', fields)
+        self.assertNotIn('other.opus_pre_skip', fields)
+
+    def test_mp4_opus_empty_sample_entry(self) -> None:
+        fields = dict(_MP4._parse_opus(b''))
+        self.assertEqual(fields, {
+            'codec': 'opus',
+            'is_lossless': False,
+            'samplerate': 48000,
+        })
