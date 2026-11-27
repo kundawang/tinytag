@@ -16,7 +16,7 @@ from sys import stdout
 from unittest import skipIf, TestCase
 
 from tinytag import ParseError, TinyTagException, UnsupportedFormatError
-from tinytag import Image, Images, OtherFields, OtherImages, TinyTag
+from tinytag import Image, Images, OtherFields, OtherImages, PrivateFrames, TinyTag
 from tinytag.tinytag import _ID3, _MPEG, _Ogg, _Wave, _Flac, _Wma, _MP4, _Aiff
 
 TYPE_CHECKING = False
@@ -3166,6 +3166,7 @@ class TestAll(TestCase):
                     key: val for key, val in tag.__dict__.items()
                     if not key.startswith('_') and key != 'filename'
                     and val is not None and not isinstance(val, Images)
+                    and not isinstance(val, PrivateFrames)
                 }
                 self.compare_tag(results, expected)
 
@@ -3182,6 +3183,7 @@ class TestAll(TestCase):
                     key: val for key, val in tag.__dict__.items()
                     if not key.startswith('_') and key != 'filename'
                     and val is not None and not isinstance(val, Images)
+                    and not isinstance(val, PrivateFrames)
                 }
                 filtered_expected = {
                     key: val for key, val in expected.items()
@@ -3208,6 +3210,7 @@ class TestAll(TestCase):
                     key: val for key, val in tag.__dict__.items()
                     if not key.startswith('_') and key != 'filename'
                     and val is not None and not isinstance(val, Images)
+                    and not isinstance(val, PrivateFrames)
                     and not isinstance(val, OtherFields)
                 }
                 filtered_expected = {
@@ -3303,6 +3306,152 @@ class TestAll(TestCase):
         self.assertEqual(image.description, description)
         self.assertEqual(image.size, size)
         self.assertEqual(image.data, data)
+
+    @staticmethod
+    def _id3_tag(frames: bytes, major: int = 4) -> bytes:
+        if major == 4:
+            size = bytes((
+                (len(frames) >> 21) & 0x7F, (len(frames) >> 14) & 0x7F,
+                (len(frames) >> 7) & 0x7F, len(frames) & 0x7F,
+            ))
+        else:  # ID3v2.3 uses a regular 32-bit frame size
+            size = len(frames).to_bytes(4, 'big')
+        return b'ID3' + bytes((major, 0, 0)) + size + frames
+
+    @staticmethod
+    def _id3_frame(frame_id: bytes, content: bytes, major: int = 4) -> bytes:
+        if major == 4:
+            size = bytes((
+                (len(content) >> 21) & 0x7F, (len(content) >> 14) & 0x7F,
+                (len(content) >> 7) & 0x7F, len(content) & 0x7F,
+            ))
+        else:
+            size = len(content).to_bytes(4, 'big')
+        return frame_id + size + b'\x00\x00' + content
+
+    def _priv_frame(self, owner: bytes, data: bytes,
+                    major: int = 4) -> bytes:
+        return self._id3_frame(b'PRIV', owner + b'\x00' + data, major)
+
+    def test_private_frames_sample(self) -> None:
+        tag = TinyTag.get(os.path.join(SAMPLE_FOLDER, 'priv_frames.mp3'))
+        private_frames = tag.private_frames
+        # Adjacent text frames remain unaffected
+        self.assertEqual(tag.title, 'Priv Frame Test')
+        self.assertEqual(tag.album, 'Priv Album')
+        # Owner identifiers in first-seen order, malformed frame skipped
+        self.assertEqual(private_frames.owners(), (
+            'com.example.podcast.timestamp', 'com.example.other', '',
+            'com.example.padded',
+        ))
+        # Fixed binary payload with NUL bytes and 0xFF is preserved exactly
+        self.assertEqual(private_frames['com.example.podcast.timestamp'], (
+            b'\x00\x01\x02\xff\xfe\x00\xff\x00binary\x00data\xff',
+            b'\xde\xad\xbe\xef',
+        ))
+        self.assertEqual(
+            private_frames.get('com.example.other'),
+            (b'\xffabc\x00\xff\x00',)
+        )
+        # Empty owner identifier is represented by the empty string
+        self.assertIn('', private_frames)
+        self.assertEqual(private_frames[''], (b'no-owner-data\x00\xff',))
+        # Trailing NUL bytes in payloads are preserved
+        self.assertEqual(
+            private_frames['com.example.padded'], (b'xyz\x00\x00',))
+        # Unknown owners return None / raise KeyError
+        self.assertIsNone(private_frames.get('unknown.owner'))
+        with self.assertRaises(KeyError):
+            private_frames['unknown.owner']
+        # XMP remains a text field in 'other', not part of the binary view
+        self.assertNotIn('XMP', private_frames)
+        self.assertEqual(tag.other['xmp'], ['<?xpacket begin="w"?>xmp body'])
+        # Binary data is not exposed through the flat string dictionary
+        self.assertNotIn('private_frames', tag.as_dict())
+        # The view is read-only: returned payloads are immutable tuples
+        with self.assertRaises(TypeError):
+            private_frames['com.example.padded'][0] = b'spam'
+
+    def test_private_frames_id3v23(self) -> None:
+        frames = (
+            self._id3_frame(b'TIT2', b'\x03v23 title', major=3)
+            + self._priv_frame(b'com.example.v23', b'\x00\xffdata', major=3)
+            + self._priv_frame(b'com.example.v23', b'2nd\x00', major=3)
+        )
+        data = self._id3_tag(frames, major=3) + b'\xff\xfb\x90\x00' * 8
+        tag = TinyTag.get(file_obj=BytesIO(data))
+        self.assertEqual(tag.title, 'v23 title')
+        self.assertEqual(
+            tag.private_frames['com.example.v23'],
+            (b'\x00\xffdata', b'2nd\x00')
+        )
+
+    def test_private_frames_malformed(self) -> None:
+        valid = self._priv_frame(b'com.example.ok', b'\x01\x02\xff')
+        # Frame without an owner terminator: skipped, next frames still parsed
+        no_terminator = self._id3_frame(
+            b'PRIV', b'com.example.no-terminator-dangling')
+        text_frame = self._id3_frame(b'TALB', b'\x03after')
+        data = self._id3_tag(valid + no_terminator + text_frame)
+        data += b'\xff\xfb\x90\x00' * 8
+        tag = TinyTag.get(file_obj=BytesIO(data))
+        self.assertEqual(tag.private_frames.owners(), ('com.example.ok',))
+        self.assertEqual(tag.private_frames['com.example.ok'],
+                         (b'\x01\x02\xff',))
+        self.assertEqual(tag.album, 'after')
+        # Declared frame size larger than the tag: bounded, no crash
+        oversized = b'PRIV' + (9999).to_bytes(4, 'big') + b'\x00\x00abc'
+        tag = TinyTag.get(file_obj=BytesIO(
+            self._id3_tag(oversized) + b'\xff\xfb\x90\x00' * 8))
+        self.assertEqual(len(tag.private_frames), 0)
+
+    def test_private_frames_truncated(self) -> None:
+        data = open(
+            os.path.join(SAMPLE_FOLDER, 'priv_frames.mp3'), 'rb').read()
+        # Truncation at various offsets, including inside PRIV frames
+        for cut in (30, 60, 120, len(data) - 1):
+            with self.subTest(cut=cut):
+                tag = TinyTag.get(file_obj=BytesIO(data[:cut]))
+                for values in tag.private_frames:
+                    self.assertIsInstance(values, str)
+                for payloads in (
+                    tag.private_frames[owner]
+                    for owner in tag.private_frames.owners()
+                ):
+                    self.assertIsInstance(payloads, tuple)
+
+    def test_private_frames_not_loaded_without_tags(self) -> None:
+        path = os.path.join(SAMPLE_FOLDER, 'priv_frames.mp3')
+        tag = TinyTag.get(path, tags=False, duration=False)
+        self.assertEqual(len(tag.private_frames), 0)
+        self.assertEqual(tag.private_frames.owners(), ())
+
+    def test_private_frames_wav_embedded_id3(self) -> None:
+        frames = (
+            self._id3_frame(b'TIT2', b'\x03wav title')
+            + self._priv_frame(b'com.example.wav', b'\x00\xff\x00')
+        )
+        id3_chunk = self._id3_tag(frames)
+        riff_size = 20 + len(id3_chunk)
+        wav = (
+            b'RIFF' + riff_size.to_bytes(4, 'little') + b'WAVE'
+            + b'id3 ' + len(id3_chunk).to_bytes(4, 'little') + id3_chunk
+        )
+        tag = TinyTag.get(file_obj=BytesIO(wav))
+        self.assertEqual(tag.title, 'wav title')
+        self.assertEqual(tag.private_frames['com.example.wav'],
+                         (b'\x00\xff\x00',))
+
+    def test_private_frames_equality_and_repr(self) -> None:
+        frames = self._priv_frame(b'com.example.a', b'\x00\xff')
+        data = self._id3_tag(frames) + b'\xff\xfb\x90\x00' * 8
+        tag = TinyTag.get(file_obj=BytesIO(data))
+        other = PrivateFrames()
+        other._add('com.example.a', b'\x00\xff')
+        self.assertEqual(tag.private_frames, other)
+        self.assertIn('PrivateFrames(', repr(tag.private_frames))
+        self.assertEqual(len(tag.private_frames), 1)
+        self.assertEqual(list(tag.private_frames), ['com.example.a'])
 
     def test_images_any(self) -> None:
         tag = TinyTag.get(

@@ -294,6 +294,41 @@ Output:
 > ['another artist', 'yet another artist']
 ```
 
+### Private Frames
+
+ID3 tags may contain binary `PRIV` frames, each consisting of an owner
+identifier terminated by a zero byte and a raw binary payload. These are
+exposed through a read-only view:
+
+```python
+tag.private_frames: PrivateFrames
+```
+
+Frames are grouped by their owner identifier. The payloads are provided as
+raw `bytes` and are never decoded as text. Several frames with the same owner
+are supported, and their order is preserved. The `XMP` owner is handled
+separately and remains available as the text-based `other.xmp` field.
+
+```python
+from tinytag import PrivateFrames, TinyTag
+
+tag = TinyTag.get('/some/podcast.mp3')
+private_frames: PrivateFrames = tag.private_frames
+
+# All owner identifiers, in first-seen order
+owners: tuple[str, ...] = private_frames.owners()
+
+# Payloads of all frames with the given owner, None if none exist
+payloads: tuple[bytes, ...] | None = private_frames.get(
+    'com.example.podcast')
+if payloads:
+    first_payload: bytes = payloads[0]
+```
+
+Malformed frames without an owner terminator are skipped. Private frames are
+only read when tag parsing is enabled, and are not included in the flat
+dictionary returned by `as_dict()`.
+
 ### All Metadata
 
 If you need to receive all available metadata as key-value pairs in a flat
@@ -474,6 +509,11 @@ UnsupportedFormatError  # File format is not supported
 
 
 ## Changelog
+
+### Unreleased
+
+- ID3: Add read-only `private_frames` view for binary PRIV frames, grouped
+  by owner identifier
 
 ### 2.2.1  (2026-03-15)
 

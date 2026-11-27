@@ -111,6 +111,7 @@ class TinyTag:
 
         self.images = Images()
         self.other = OtherFields()
+        self.private_frames = PrivateFrames()
 
         self._filehandler: BinaryIO | None = None
         self._default_encoding: str | None = None  # override for some formats
@@ -119,7 +120,10 @@ class TinyTag:
         self._load_image = False
         self._duration_parsed = False
         self._tags_parsed = False
-        self.__dict__: dict[str, str | float | Images | OtherFields | None]
+        self.__dict__: dict[
+            str,
+            str | float | Images | OtherFields | PrivateFrames | None
+        ]
 
     @classmethod
     def get(cls,
@@ -189,6 +193,9 @@ class TinyTag:
             if key.startswith('_'):
                 continue
             if isinstance(value, Images):
+                continue
+            if isinstance(value, PrivateFrames):
+                # binary data is not included in the flat string dictionary
                 continue
             if not isinstance(value, OtherFields):
                 if value is None:
@@ -339,6 +346,10 @@ class TinyTag:
                 for other_key, other_values in other.other.items():
                     for other_value in other_values:
                         self._set_other_field(other_key, other_value)
+            elif isinstance(value, PrivateFrames):
+                for owner, frame_values in value._frames.items():
+                    for frame_data in frame_values:
+                        self.private_frames._add(owner, frame_data)
             elif isinstance(value, Images):
                 self.images._update(value)  # pylint: disable=protected-access
             elif value is not None:
@@ -484,6 +495,52 @@ class OtherFields(_StringListDict):
 
 class OtherImages(_ImageListDict):
     """A dictionary containing additional images embedded in an audio file."""
+
+
+class PrivateFrames:
+    """A read-only view of binary PRIV frames embedded in an audio file.
+
+    Frames are grouped by their owner identifier, which is decoded using
+    ISO-8859-1 as specified by ID3. Each owner maps to a tuple of the raw,
+    undecoded frame payloads, in the order in which the frames occur in the
+    file. Several frames with the same owner identifier are supported.
+    """
+
+    def __init__(self) -> None:
+        self._frames: dict[str, list[bytes]] = {}
+
+    def _add(self, owner: str, data: bytes) -> None:
+        self._frames.setdefault(owner, []).append(data)
+
+    def get(self, owner: str) -> tuple[bytes, ...] | None:
+        """Return the payloads of all frames with the given owner,
+        or None if no such frame exists."""
+        values = self._frames.get(owner)
+        return None if values is None else tuple(values)
+
+    def owners(self) -> tuple[str, ...]:
+        """Return all owner identifiers, in first-seen order."""
+        return tuple(self._frames)
+
+    def __getitem__(self, owner: str) -> tuple[bytes, ...]:
+        return tuple(self._frames[owner])
+
+    def __contains__(self, owner: object) -> bool:
+        return owner in self._frames
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._frames)
+
+    def __len__(self) -> int:
+        return len(self._frames)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PrivateFrames):
+            return NotImplemented
+        return self._frames == other._frames
+
+    def __repr__(self) -> str:
+        return f'PrivateFrames({self._frames!r})'
 
 
 class _MP4(TinyTag):
@@ -1383,12 +1440,23 @@ class _ID3(TinyTag):
                 self._set_custom_field(description, value)
         elif self._parse_tags and frame_id == b'PRIV':
             content = fh.read(frame_size)
-            owner_id_end_pos = self._find_string_end_pos(content)
-            owner_id = content[:owner_id_end_pos - 1]
-            if owner_id == b'XMP':
-                value = self._unpad_bytes(
-                    content[owner_id_end_pos:]).decode('utf-8', 'replace')
-                self._set_other_field('xmp', value)
+            # Frame structure: owner identifier terminated by a zero byte,
+            # followed by the raw (binary) private data.
+            terminator_pos = content.find(b'\x00')
+            if terminator_pos < 0:
+                # Malformed frame without an owner terminator, skip it
+                pass
+            else:
+                owner = content[:terminator_pos].decode('ISO-8859-1')
+                data = content[terminator_pos + 1:]
+                if owner == 'XMP':
+                    # Keep the existing text-based XMP behavior unchanged
+                    value = self._unpad_bytes(data).decode(
+                        'utf-8', 'replace')
+                    self._set_other_field('xmp', value)
+                else:
+                    # Expose raw bytes only, never decode binary payloads
+                    self.private_frames._add(owner, data)
         elif self._parse_tags and frame_id not in self._IGNORED_FRAME_IDS:
             # unknown, try to add to other dict
             content = fh.read(frame_size)
