@@ -34,6 +34,7 @@ python3 -m pip install tinytag
     * FLAC
     * ASF (WMA)
     * AIFF / AIFF-C
+    * TTA (True Audio)
   * Same API for all formats
   * Small, portable library
   * High code coverage
@@ -200,6 +201,9 @@ value provided by the format is used.
     audio/ogg; codecs="opus"
     audio/ogg; codecs="speex"
     audio/ogg; codecs="vorbis"
+
+    # TTA
+    audio/x-tta
 
     # WAV
     audio/wav

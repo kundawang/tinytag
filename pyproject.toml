@@ -23,7 +23,8 @@ keywords = [
     "opus",
     "flac",
     "wma",
-    "aiff"
+    "aiff",
+    "tta"
 ]
 classifiers = [
     "Programming Language :: Python",

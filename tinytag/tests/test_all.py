@@ -17,7 +17,9 @@ from unittest import skipIf, TestCase
 
 from tinytag import ParseError, TinyTagException, UnsupportedFormatError
 from tinytag import Image, Images, OtherFields, OtherImages, TinyTag
-from tinytag.tinytag import _ID3, _MPEG, _Ogg, _Wave, _Flac, _ASF, _MP4, _Aiff
+from tinytag.tinytag import (
+    _ID3, _MPEG, _Ogg, _Wave, _Flac, _ASF, _MP4, _Aiff, _Tta
+)
 
 TYPE_CHECKING = False
 
@@ -3020,6 +3022,52 @@ TEST_FILES: dict[str, ExpectedTag] = dict([
         'mime_type': 'audio/aiff',
         'filesize': 12,
     }),
+    ('tta1sStereo.tta', {
+        'other': OtherFields(),
+        'mime_type': 'audio/x-tta',
+        'is_lossless': True,
+        'channels': 2,
+        'bitdepth': 16,
+        'samplerate': 44100,
+        'duration': 1.0,
+        'bitrate': 158.112,
+        'filesize': 19794,
+    }),
+    ('tta_id3v2.tta', {
+        'other': OtherFields(),
+        'mime_type': 'audio/x-tta',
+        'is_lossless': True,
+        'channels': 2,
+        'bitdepth': 16,
+        'samplerate': 44100,
+        'duration': 1.0,
+        'bitrate': 158.112,
+        'filesize': 19914,
+        'title': 'TTA Title',
+        'artist': 'TTA Artist',
+        'album': 'TTA Album',
+        'year': '2026',
+        'track': 5,
+        'genre': 'Metal',
+    }),
+    ('tta_id3v1.tta', {
+        'other': OtherFields(),
+        'mime_type': 'audio/x-tta',
+        'is_lossless': True,
+        'channels': 2,
+        'bitdepth': 16,
+        'samplerate': 44100,
+        'duration': 1.0,
+        'bitrate': 158.112,
+        'filesize': 19922,
+        'title': 'ID3v1 Title',
+        'artist': 'ID3v1 Artist',
+        'album': 'ID3v1 Album',
+        'year': '2026',
+        'track': 3,
+        'genre': 'Metal',
+        'comment': 'ID3v1 comment',
+    }),
 ])
 
 IMAGE_TEST_FILES: dict[str, ExpectedImages] = dict([
@@ -3428,11 +3476,57 @@ class TestAll(TestCase):
             ('invalid_file.wav', _Wave),
             ('invalid_file.asf', _ASF),
             ('invalid_file.aiff', _Aiff),
+            ('invalid_file.tta', _Tta),
         ):
             with self.subTest(path=path, cls=cls):
                 with self.assertRaises(ParseError) as context:
                     cls.get(os.path.join(SAMPLE_FOLDER, path))
                 self.assertIsInstance(context.exception, TinyTagException)
+
+    def test_invalid_tta_files(self) -> None:
+        for path, error_message in (
+            ('tta_invalid_header.tta', 'Invalid TTA header'),
+            ('tta_bad_magic.tta', 'Invalid TTA header'),
+            ('tta_invalid_format.tta', 'Invalid TTA audio format'),
+            ('tta_bad_crc.tta', 'Invalid TTA header CRC'),
+            ('tta_invalid_channels.tta', 'Invalid TTA header'),
+            ('tta_invalid_bitdepth.tta', 'Invalid TTA header'),
+            ('tta_invalid_samplerate.tta', 'Invalid TTA sample rate'),
+            ('tta_invalid_samples.tta', 'Invalid TTA sample count'),
+            ('tta_sample_count_mismatch.tta', 'Invalid TTA sample count'),
+            ('tta_truncated.tta', 'Truncated TTA file'),
+        ):
+            for parse_tags, parse_duration in (
+                (True, True), (False, True), (True, False),
+            ):
+                with self.subTest(
+                    path=path,
+                    parse_tags=parse_tags,
+                    parse_duration=parse_duration
+                ):
+                    with self.assertRaises(ParseError) as context:
+                        TinyTag.get(
+                            os.path.join(SAMPLE_FOLDER, path),
+                            tags=parse_tags,
+                            duration=parse_duration)
+                    self.assertEqual(str(context.exception), error_message)
+
+    def test_tta_file_obj_compatibility(self) -> None:
+        path = os.path.join(SAMPLE_FOLDER, 'tta_id3v2.tta')
+        with open(path, 'rb') as file_handle:
+            tag = TinyTag.get(file_obj=file_handle)
+            file_handle.seek(0)
+            tag_bytesio = TinyTag.get(file_obj=BytesIO(file_handle.read()))
+        for value in (tag, tag_bytesio):
+            self.assertEqual(value.mime_type, 'audio/x-tta')
+            self.assertEqual(value.filesize, 19914)
+            self.assertEqual(value.channels, 2)
+            self.assertEqual(value.bitdepth, 16)
+            self.assertEqual(value.samplerate, 44100)
+            self.assertEqual(value.duration, 1.0)
+            self.assertEqual(value.artist, 'TTA Artist')
+            self.assertEqual(value.title, 'TTA Title')
+        self.assertEqual(tag.filesize, tag_bytesio.filesize)
 
     def test_image_construction(self) -> None:
         name = 'front_cover'
@@ -3497,6 +3591,8 @@ class TestAll(TestCase):
             ('detect_asf.x', _ASF),
             ('detect_mp4_m4a.x', _MP4),
             ('detect_aiff.x', _Aiff),
+            ('detect_tta.x', _Tta),
+            ('detect_tta_id3v2.x', _Tta),
         ):
             with self.subTest(testfile=testfile, expected=expected):
                 filename = os.path.join(SAMPLE_FOLDER, testfile)

@@ -35,6 +35,7 @@ from binascii import a2b_base64
 from io import BytesIO
 from os import PathLike, SEEK_CUR, SEEK_END, environ, fsdecode
 from struct import unpack, unpack_from
+from zlib import crc32
 
 TYPE_CHECKING = False
 
@@ -80,7 +81,8 @@ class TinyTag:
         '.wav', '.flac',
         '.wma', '.wmv', '.asf',
         '.m4b', '.m4a', '.m4r', '.m4v', '.mp4', '.aax', '.aaxc',
-        '.aiff', '.aifc', '.aif', '.afc'
+        '.aiff', '.aifc', '.aif', '.afc',
+        '.tta'
     )
     _OTHER_PREFIX = 'other.'
     _file_extension_mapping: dict[tuple[str, ...], type[TinyTag]] | None = None
@@ -221,6 +223,7 @@ class TinyTag:
                 ('.m4b', '.m4a', '.m4r', '.m4v', '.mp4',
                  '.aax', '.aaxc'): _MP4,
                 ('.aiff', '.aifc', '.aif', '.afc'): _Aiff,
+                ('.tta',): _Tta,
             }
         filename = filename.lower()
         for ext, tagclass in cls._file_extension_mapping.items():
@@ -236,7 +239,16 @@ class TinyTag:
         # https://en.wikipedia.org/wiki/List_of_file_signatures
         header = filehandle.read(30)
         if header.startswith(b'ID3'):
+            # TTA files may contain a leading ID3v2 tag
+            # pylint: disable=protected-access
+            if len(header) >= 30:
+                tag_size = _ID3._unsynchsafe(header, 6)
+                filehandle.seek(_ID3._ID3V2_HEADER_SIZE + tag_size)
+                if filehandle.read(4) == b'TTA1':
+                    return _Tta
             return _ID3
+        if header.startswith(b'TTA1'):
+            return _Tta
         if (len(header) >= 2
                 and header[0] == 0xFF and (header[1] & 0xE0) == 0xE0):
             footer = None
@@ -1653,6 +1665,100 @@ class _MPEG(TinyTag):
         frames = unpack_from('>I', content, offset)[0]
         offset += 4
         return frames, byte_count
+
+
+class _Tta(TinyTag):
+    """TTA (True Audio) Parser.
+
+    https://true-audio.com/TTA_Lossless_Audio_Codec_-_Format_Description
+    """
+
+    _HEADER_SIZE = 22
+    _FRAME_TIME_NUMERATOR = 256
+    _FRAME_TIME_DENOMINATOR = 245
+    _TTA1_AUDIO_FORMAT = 1
+    # The decoded data of a plausible TTA file is never more than 50 times
+    # the size of its compressed audio data
+    _MAX_COMPRESSION_RATIO = 50
+
+    def _parse(self, fh: BinaryIO) -> None:
+        # pylint: disable=protected-access
+        # A TTA file may be preceded by an ID3v2 tag
+        id3 = _ID3()
+        id3.filename = self.filename
+        id3.filesize = self.filesize
+        id3._default_encoding = self._default_encoding
+        id3._load_image = self._load_image
+        id3._parse_tags = self._parse_tags
+        audio_offset = fh.tell()
+        if self._parse_tags:
+            tag_size = id3._parse_id3v2(fh)
+        else:
+            tag_size, _extended, _major = id3._parse_id3v2_header(fh)
+        if tag_size > 0:
+            audio_offset += id3._ID3V2_HEADER_SIZE + tag_size
+        fh.seek(audio_offset)
+        header = fh.read(self._HEADER_SIZE)
+        if (len(header) < self._HEADER_SIZE
+                or not header.startswith(b'TTA1')):
+            raise ParseError('Invalid TTA header')
+        (audio_format, channels, bitdepth, samplerate,
+         total_samples, header_crc) = unpack('<HHHIII', header[4:])
+        if audio_format != self._TTA1_AUDIO_FORMAT:
+            raise ParseError('Invalid TTA audio format')
+        if (crc32(header[:18]) & 0xFFFFFFFF) != header_crc:
+            raise ParseError('Invalid TTA header CRC')
+        if channels == 0 or bitdepth == 0:
+            raise ParseError('Invalid TTA header')
+        if samplerate == 0:
+            raise ParseError('Invalid TTA sample rate')
+        if total_samples == 0:
+            raise ParseError('Invalid TTA sample count')
+        frame_length = (
+            samplerate * self._FRAME_TIME_NUMERATOR
+            // self._FRAME_TIME_DENOMINATOR
+        )
+        frame_count = (
+            (total_samples + frame_length - 1) // frame_length
+        )
+        seek_table_size = (frame_count + 1) * 4
+        # Header, seek table entries, per-frame CRCs and footer CRC
+        minimum_size = (
+            audio_offset + self._HEADER_SIZE + seek_table_size
+            + frame_count * 4 + 4
+        )
+        if self.filesize < minimum_size:
+            raise ParseError('Truncated TTA file')
+        # The declared sample count must stay within the file boundary:
+        # its uncompressed size must not vastly exceed the available data
+        audio_size = self.filesize - minimum_size
+        bytes_per_sample = channels * bitdepth // 8
+        if (total_samples * bytes_per_sample
+                > audio_size * self._MAX_COMPRESSION_RATIO):
+            raise ParseError('Invalid TTA sample count')
+        self.mime_type = 'audio/x-tta'
+        end_padding = 0
+        if self.filesize >= id3._ID3V1_TAG_SIZE:
+            # try parsing id3v1 at the end of file
+            fh.seek(-id3._ID3V1_TAG_SIZE, SEEK_END)
+            if id3._parse_id3v1(fh):
+                end_padding = id3._ID3V1_TAG_SIZE
+        if self._parse_duration:
+            self.channels = channels
+            self.bitdepth = bitdepth
+            self.samplerate = samplerate
+            self.duration = total_samples / samplerate
+            self.is_lossless = True
+            audio_start = (
+                audio_offset + self._HEADER_SIZE + seek_table_size
+            )
+            self.bitrate = (
+                (self.filesize - audio_start - end_padding)
+                * 8 / self.duration / 1000
+            )
+        self._update(id3)
+        self._tags_parsed = self._parse_tags
+        self._duration_parsed = self._parse_duration
 
 
 class _Ogg(TinyTag):
