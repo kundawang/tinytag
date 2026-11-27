@@ -34,6 +34,7 @@ python3 -m pip install tinytag
     * FLAC
     * ASF (WMA)
     * AIFF / AIFF-C
+    * CAF (Core Audio Format)
   * Same API for all formats
   * Small, portable library
   * High code coverage
@@ -182,6 +183,10 @@ is used.
     # AIFF
     audio/aiff
     audio/aiff; codecs="<FourCC>"  # AIFF-C compression type, e.g. "alaw"
+
+    # CAF
+    audio/x-caf
+    audio/x-caf; codecs="<FourCC>"  # CAF audio format ID, e.g. "lpcm"
 
     # FLAC
     audio/flac
@@ -523,6 +528,7 @@ UnsupportedFormatError  # File format is not supported
 - WAV: Include unknown fields in 'other' dictionary
 - WAV: Calculate bitrate/duration correctly
 - AIFF/WAV: Read whole ID3 chunk before parsing
+- CAF: Add support for reading fixed-packet-size LPCM audio properties
 - WMA: Stop parsing if object size is smaller than header
 - WMA: Make magic header detection more strict
 - Various performance improvements

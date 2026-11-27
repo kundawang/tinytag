@@ -17,7 +17,9 @@ from unittest import skipIf, TestCase
 
 from tinytag import ParseError, TinyTagException, UnsupportedFormatError
 from tinytag import Image, Images, OtherFields, OtherImages, TinyTag
-from tinytag.tinytag import _ID3, _MPEG, _Ogg, _Wave, _Flac, _ASF, _MP4, _Aiff
+from tinytag.tinytag import (
+    _ID3, _MPEG, _Ogg, _Wave, _Flac, _ASF, _MP4, _Aiff, _Caf,
+)
 
 TYPE_CHECKING = False
 
@@ -2800,6 +2802,32 @@ TEST_FILES: dict[str, ExpectedTag] = dict([
         'is_lossless': True,
         'filesize': 4096,
     }),
+    ('lpcm_44100_stereo_1s.caf', {
+        'other': OtherFields(),
+        'mime_type': 'audio/x-caf; codecs="lpcm"',
+        'is_lossless': True,
+        'channels': 2,
+        'duration': 1.0,
+        'filesize': 176500,
+        'bitrate': 1411.2,
+        'samplerate': 44100,
+        'bitdepth': 16,
+    }),
+    ('variable_packets_with_pakt.caf', {
+        'other': OtherFields(),
+        'mime_type': 'audio/x-caf; codecs="lpcm"',
+        'is_lossless': True,
+        'channels': 2,
+        'duration': 0.0022675736961451248,
+        'filesize': 520,
+        'bitrate': 1411.2,
+        'samplerate': 44100,
+        'bitdepth': 16,
+    }),
+    ('empty_file.caf', {
+        'other': OtherFields(),
+        'filesize': 0,
+    }),
     ('magic_header_only_id3.x', {
         'other': OtherFields(),
         'mime_type': 'audio/mpeg',
@@ -3007,6 +3035,16 @@ TEST_FILES: dict[str, ExpectedTag] = dict([
         'other': OtherFields(),
         'mime_type': 'audio/aiff',
         'filesize': 12,
+    }),
+    ('detect_caf.x', {
+        'other': OtherFields(),
+        'mime_type': 'audio/x-caf; codecs="lpcm"',
+        'is_lossless': True,
+        'channels': 2,
+        'duration': 0.0,
+        'filesize': 68,
+        'samplerate': 44100,
+        'bitdepth': 16,
     }),
 ])
 
@@ -3417,11 +3455,37 @@ class TestAll(TestCase):
             ('invalid_file.wav', _Wave),
             ('invalid_file.asf', _ASF),
             ('invalid_file.aiff', _Aiff),
+            ('invalid_file.caf', _Caf),
         ):
             with self.subTest(path=path, cls=cls):
                 with self.assertRaises(ParseError) as context:
                     cls.get(os.path.join(SAMPLE_FOLDER, path))
                 self.assertIsInstance(context.exception, TinyTagException)
+
+    def test_invalid_caf_file(self) -> None:
+        for path in (
+            'invalid_data_chunk_length.caf',
+            'missing_desc.caf',
+            'missing_data.caf',
+            'invalid_sample_rate.caf',
+            'truncated.caf',
+            'truncated_data.caf',
+            'variable_packets_no_pakt.caf',
+            'audio_size_mismatch.caf',
+            'undersized_desc.caf',
+            'undersized_data.caf',
+            'undersized_pakt.caf',
+        ):
+            with self.subTest(path=path):
+                with self.assertRaises(ParseError) as context:
+                    TinyTag.get(os.path.join(SAMPLE_FOLDER, path))
+                self.assertIsInstance(context.exception, TinyTagException)
+        # Missing desc/data chunks must not matter when duration parsing
+        # is disabled.
+        TinyTag.get(
+            os.path.join(SAMPLE_FOLDER, 'missing_desc.caf'), duration=False)
+        TinyTag.get(
+            os.path.join(SAMPLE_FOLDER, 'missing_data.caf'), duration=False)
 
     def test_image_construction(self) -> None:
         name = 'front_cover'
@@ -3486,6 +3550,7 @@ class TestAll(TestCase):
             ('detect_asf.x', _ASF),
             ('detect_mp4_m4a.x', _MP4),
             ('detect_aiff.x', _Aiff),
+            ('detect_caf.x', _Caf),
         ):
             with self.subTest(testfile=testfile, expected=expected):
                 filename = os.path.join(SAMPLE_FOLDER, testfile)

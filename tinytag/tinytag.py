@@ -33,6 +33,7 @@
 from __future__ import annotations
 from binascii import a2b_base64
 from io import BytesIO
+from math import isfinite
 from os import PathLike, SEEK_CUR, SEEK_END, environ, fsdecode
 from struct import unpack, unpack_from
 
@@ -80,7 +81,8 @@ class TinyTag:
         '.wav', '.flac',
         '.wma', '.wmv', '.asf',
         '.m4b', '.m4a', '.m4r', '.m4v', '.mp4', '.aax', '.aaxc',
-        '.aiff', '.aifc', '.aif', '.afc'
+        '.aiff', '.aifc', '.aif', '.afc',
+        '.caf'
     )
     _OTHER_PREFIX = 'other.'
     _file_extension_mapping: dict[tuple[str, ...], type[TinyTag]] | None = None
@@ -218,6 +220,7 @@ class TinyTag:
                 ('.m4b', '.m4a', '.m4r', '.m4v', '.mp4',
                  '.aax', '.aaxc'): _MP4,
                 ('.aiff', '.aifc', '.aif', '.afc'): _Aiff,
+                ('.caf',): _Caf,
             }
         filename = filename.lower()
         for ext, tagclass in cls._file_extension_mapping.items():
@@ -264,6 +267,8 @@ class TinyTag:
         if (header.startswith(b'FORM')
                 and header.startswith((b'AIFF', b'AIFC'), 8)):
             return _Aiff
+        if header.startswith(b'caff'):
+            return _Caf
         return None
 
     @classmethod
@@ -2528,4 +2533,101 @@ class _Aiff(TinyTag):
             else:  # some other chunk, just skip the data
                 fh.seek(subchunk_size, SEEK_CUR)
             chunk_header = fh.read(header_len)
+        self._tags_parsed = self._parse_tags
+
+
+class _Caf(TinyTag):
+    """CAF (Core Audio Format) Parser.
+
+    See the 'CAF File Specification' chapter of Apple's
+    'Core Audio Overview' documentation.
+    """
+
+    _CHUNK_HEADER_LEN = 12  # chunk type (4 bytes) + chunk size (8 bytes)
+    _DESC_CHUNK_SIZE = 32
+    _DATA_HEADER_LEN = 4  # edit count
+    _PAKT_HEADER_LEN = 32
+    _LOSSLESS_FORMATS = {
+        b'lpcm',  # Linear PCM
+        b'alac',  # Apple Lossless
+        b'flac',  # FLAC
+    }
+
+    def _parse(self, fh: BinaryIO) -> None:
+        header = fh.read(8)
+        if not header.startswith(b'caff'):
+            raise ParseError('Invalid CAF header')
+        self.mime_type = 'audio/x-caf'
+        bytes_per_packet = 0
+        frames_per_packet = 0
+        audio_size = 0
+        pakt_num_valid_frames = 0
+        pakt_available = False
+        desc_seen = False
+        data_seen = False
+        chunk_header = fh.read(self._CHUNK_HEADER_LEN)
+        while len(chunk_header) == self._CHUNK_HEADER_LEN:
+            chunk_type, chunk_size = unpack_from('>4sq', chunk_header)
+            chunk_end = fh.tell() + chunk_size
+            if chunk_end > self.filesize:
+                raise ParseError('Truncated CAF chunk data')
+            if self._parse_duration and chunk_type == b'desc':
+                if chunk_size < self._DESC_CHUNK_SIZE:
+                    raise ParseError('Invalid CAF audio description chunk')
+                chunk = fh.read(self._DESC_CHUNK_SIZE)
+                (sample_rate, format_id, _format_flags, bytes_per_packet,
+                 frames_per_packet, channels, bitdepth) = \
+                    unpack_from('>d4sIIIII', chunk)
+                if not isfinite(sample_rate) or sample_rate <= 0:
+                    raise ParseError('Invalid CAF sample rate')
+                if channels > 0:
+                    self.channels = channels
+                if bitdepth > 0:
+                    self.bitdepth = bitdepth
+                self.samplerate = int(sample_rate)
+                self.mime_type = (
+                    f'audio/x-caf; codecs="{format_id.decode("latin-1")}"')
+                self.is_lossless = format_id in self._LOSSLESS_FORMATS
+                desc_seen = True
+            elif self._parse_duration and chunk_type == b'data':
+                if chunk_size < self._DATA_HEADER_LEN:
+                    raise ParseError('Invalid CAF audio data chunk')
+                audio_size = chunk_size - self._DATA_HEADER_LEN
+                data_seen = True
+            elif self._parse_duration and chunk_type == b'pakt':
+                if chunk_size < self._PAKT_HEADER_LEN:
+                    raise ParseError('Invalid CAF packet table chunk')
+                chunk = fh.read(self._PAKT_HEADER_LEN)
+                (_num_packets, pakt_num_valid_frames, _priming_frames,
+                 _remainder_frames) = unpack_from('>qqqq', chunk)
+                pakt_available = True
+            # Unknown chunks and any remaining chunk data are skipped.
+            fh.seek(chunk_end)
+            chunk_header = fh.read(self._CHUNK_HEADER_LEN)
+        if self._parse_duration:
+            if not desc_seen:
+                raise ParseError('Missing CAF audio description chunk')
+            if not data_seen:
+                raise ParseError('Missing CAF audio data chunk')
+            if frames_per_packet > 0 and bytes_per_packet > 0:
+                # Constant (fixed) packet size: derive the number of frames
+                # from the audio data length and the packet description.
+                if audio_size % bytes_per_packet != 0:
+                    raise ParseError(
+                        'CAF audio data size does not match packet size')
+                num_packets = audio_size // bytes_per_packet
+                num_frames = num_packets * frames_per_packet
+            else:
+                # Variable packet size: the packet table is required to
+                # determine the number of valid frames.
+                if not pakt_available:
+                    raise ParseError(
+                        'Variable-size packets without CAF packet table')
+                num_frames = pakt_num_valid_frames
+            samplerate = self.samplerate
+            assert samplerate is not None  # desc chunk was parsed
+            self.duration = num_frames / samplerate
+            if self.duration:
+                self.bitrate = audio_size * 8 / self.duration / 1000
+            self._duration_parsed = True
         self._tags_parsed = self._parse_tags
