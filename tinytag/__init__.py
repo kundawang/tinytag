@@ -6,10 +6,10 @@
 __version__ = '2.2.1'
 
 from .tinytag import (
-    TinyTag, Image, Images, OtherFields, OtherImages,
+    TinyTag, Image, Images, Comment, Comments, OtherFields, OtherImages,
     TinyTagException, ParseError, UnsupportedFormatError
 )
 __all__ = (
-    "TinyTag", "Image", "Images", "OtherFields", "OtherImages",
-    "TinyTagException", "ParseError", "UnsupportedFormatError"
+    "TinyTag", "Image", "Images", "Comment", "Comments", "OtherFields",
+    "OtherImages", "TinyTagException", "ParseError", "UnsupportedFormatError"
 )

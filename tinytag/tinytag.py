@@ -109,6 +109,7 @@ class TinyTag:
         self.comment: str | None = None
 
         self.images = Images()
+        self.comments = Comments()
         self.other = OtherFields()
 
         self._filehandler: BinaryIO | None = None
@@ -118,7 +119,9 @@ class TinyTag:
         self._load_image = False
         self._duration_parsed = False
         self._tags_parsed = False
-        self.__dict__: dict[str, str | float | Images | OtherFields | None]
+        self.__dict__: dict[
+            str, str | float | Images | Comments | OtherFields | None
+        ]
 
     @classmethod
     def get(cls,
@@ -187,7 +190,7 @@ class TinyTag:
         for key, value in self.__dict__.items():
             if key.startswith('_'):
                 continue
-            if isinstance(value, Images):
+            if isinstance(value, (Images, Comments)):
                 continue
             if not isinstance(value, OtherFields):
                 if value is None:
@@ -337,6 +340,9 @@ class TinyTag:
                 for other_key, other_values in other.other.items():
                     for other_value in other_values:
                         self._set_other_field(other_key, other_value)
+            elif isinstance(value, Comments):
+                for comment in value:
+                    self.comments._add(comment)  # pylint: disable=protected-access
             elif isinstance(value, Images):
                 self.images._update(value)  # pylint: disable=protected-access
             elif value is not None:
@@ -474,6 +480,89 @@ class Image:
             variables["data"] = (data[:45] + b'..') if len(data) > 45 else data
         data_str = ', '.join(f'{k}={v!r}' for k, v in variables.items())
         return f'{type(self).__name__}({data_str})'
+
+
+class Comment:
+    """A class representing an ID3 comment frame (v2.2 COM / v2.3+ COMM)."""
+
+    def __init__(self,
+                 language: str,
+                 description: str,
+                 text: str,
+                 frame_id: str | None = None) -> None:
+        self.language = language
+        self.description = description
+        self.text = text
+        self.frame_id = frame_id
+
+    def __repr__(self) -> str:
+        return (f'{type(self).__name__}('
+                f'language={self.language!r}, '
+                f'description={self.description!r}, '
+                f'text={self.text!r}, '
+                f'frame_id={self.frame_id!r})')
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Comment):
+            return NotImplemented
+        return vars(self) == vars(other)
+
+
+class Comments:
+    """An ordered, list-like container for ID3 comment frame variants.
+
+    Every COM/COMM frame is kept in its original order, including
+    duplicates and comments sharing a language but using different
+    descriptions.
+    """
+
+    def __init__(self) -> None:
+        self._comments: list[Comment] = []
+
+    def _add(self, comment: Comment) -> None:
+        self._comments.append(comment)
+
+    @property
+    def all(self) -> list[Comment]:
+        """Return all comments in their original frame order."""
+        return list(self._comments)
+
+    def get(self,
+            language: str | None = None,
+            description: str | None = None) -> list[Comment]:
+        """Return comments matching the given language and/or description.
+
+        Language matching is case-insensitive. Arguments left at ``None``
+        are not used for filtering.
+        """
+        results = self._comments
+        if language is not None:
+            language = language.lower()
+            results = [comment for comment in results
+                       if comment.language.lower() == language]
+        if description is not None:
+            results = [comment for comment in results
+                       if comment.description == description]
+        return list(results)
+
+    def __iter__(self) -> Iterator[Comment]:
+        return iter(self._comments)
+
+    def __len__(self) -> int:
+        return len(self._comments)
+
+    def __getitem__(self, index: int) -> Comment:
+        return self._comments[index]
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Comments):
+            return self._comments == other._comments
+        if isinstance(other, list):
+            return self._comments == other
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f'Comments({self._comments!r})'
 
 
 class OtherFields(_StringListDict):
@@ -1339,7 +1428,18 @@ class _ID3(TinyTag):
         if self._parse_tags and frame_id in self._ID3_MAPPING:
             fieldname = self._ID3_MAPPING[frame_id]
             content = fh.read(frame_size)
-            if fieldname in {'comment', 'other.lyrics'}:
+            if fieldname == 'comment':
+                comment = self._parse_comment_frame(frame_id, content)
+                if comment is not None:
+                    self.comments._add(comment)  # pylint: disable=protected-access
+                    # check if comment is a key-value pair (used by iTunes)
+                    if comment.description and comment.text:
+                        self._set_custom_field(
+                            comment.description, comment.text)
+                    else:
+                        self._set_field(fieldname, comment.text)
+                return frame_size
+            if fieldname == 'other.lyrics':
                 encoding = content[0]
                 content = content[4:]
                 end_pos = self._find_string_end_pos(content, encoding)
@@ -1347,10 +1447,6 @@ class _ID3(TinyTag):
                 if end_pos < len(content):
                     content_descriptor = value
                     value = self._decode_string(content[end_pos:], encoding)
-                    # check if comment is a key-value pair (used by iTunes)
-                    if fieldname == 'comment' and content_descriptor and value:
-                        self._set_custom_field(content_descriptor, value)
-                        return frame_size
                 self._set_field(fieldname, value)
                 return frame_size
             if frame_id.startswith(b'W'):  # URL frame, no custom encoding
@@ -1435,6 +1531,65 @@ class _ID3(TinyTag):
         else:  # skip frame
             fh.seek(frame_size, SEEK_CUR)
         return frame_size
+
+    def _parse_comment_frame(self,
+                             frame_id: bytes,
+                             content: bytes) -> Comment | None:
+        # Parse an ID3v2.2 COM or ID3v2.3/2.4 COMM frame into a Comment.
+        # Frame layout: <encoding byte><3 byte language><short content
+        # descriptor><terminator><full text>. Returns None for a frame that
+        # is too short to contain any data.
+        if len(content) < 5:
+            # Need at least encoding, language and one payload byte
+            return None
+        encoding = content[0]
+        language_bytes = content[1:4]
+        # Language codes are three ISO-8859-1 characters. Keep only codes
+        # consisting of ASCII letters; broken codes are reported as empty.
+        language = ''
+        if (len(language_bytes) == 3
+                and all(0x41 <= byte <= 0x5A or 0x61 <= byte <= 0x7A
+                        for byte in language_bytes)):
+            language = language_bytes.decode('ISO-8859-1')
+        payload = content[4:]
+        # Respect the single/double byte terminator of the frame encoding
+        desc_end, has_terminator = self._find_string_terminator(
+            payload, encoding)
+        if has_terminator:
+            description = self._decode_string(payload[:desc_end], encoding)
+            text = self._decode_string(payload[desc_end:], encoding)
+        else:
+            # No separator between descriptor and text, or a truncated
+            # frame: treat the whole payload as the text and leave the
+            # description empty, matching the behavior for regular string
+            # frames and avoiding data loss on truncated UTF-16 content.
+            description = ''
+            text = self._decode_string(payload, encoding)
+        return Comment(
+            language=language, description=description, text=text,
+            frame_id=frame_id.decode('latin-1'))
+
+    @staticmethod
+    def _find_string_terminator(
+        content: bytes, encoding: int, start_pos: int = 0
+    ) -> tuple[int, bool]:
+        # Like _find_string_end_pos, but reports whether a terminator was
+        # found. The position points just past the terminator on success,
+        # and to the end of the content otherwise.
+        if encoding in (0x00, 0x03):  # ISO-8859-1 and UTF-8 use one zero byte
+            end_pos = content.find(b'\x00', start_pos)
+            if end_pos < 0:
+                return len(content), False
+            return end_pos + 1, True
+        # UTF-16 encodings (0x01/0x02) are terminated by two zero bytes
+        end_pos = -1
+        for i in range(start_pos, len(content) - 1, 2):
+            if content[i] == 0x00 and content[i + 1] == 0x00:
+                end_pos = i + 2
+                break
+        if end_pos < 0:
+            return len(content), False
+        return end_pos, True
 
     @staticmethod
     def _find_string_end_pos(content: bytes,

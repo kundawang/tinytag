@@ -429,6 +429,43 @@ if fish_images:
     description = image.description
 ```
 
+### Comments
+
+An audio file may contain multiple comment frames, e.g. comments in different
+languages or with different descriptions. The flat `tag.comment` field only
+keeps the text of the first comment. To access every comment variant,
+including its language, description, text and original order, use `comments`:
+
+```python
+tag.comments: Comments        # all ID3 comment frames, in frame order
+```
+
+The `Comments` container is list-like, and additionally provides a `get()`
+method to filter comments by language (case-insensitive) and/or description:
+
+```python
+from tinytag import Comment, Comments, TinyTag
+
+tag: TinyTag = TinyTag.get('/some/music.mp3')
+comments: Comments = tag.comments
+
+all_comments: list[Comment] = comments.all
+english: list[Comment] = comments.get(language='eng')
+production_notes: list[Comment] = comments.get('eng', 'Production Notes')
+
+for comment in comments:  # iteration and indexing are supported
+    language: str = comment.language      # ISO-639-2 code, '' if invalid
+    description: str = comment.description
+    text: str = comment.text
+    frame_id: str | None = comment.frame_id  # 'COMM' (v2.3/2.4) or 'COM' (v2.2)
+```
+
+Duplicate frames and comments sharing a language but using different
+descriptions are all retained. The flat `tag.comment` field and the `other`
+dictionary keep their existing values for backwards compatibility. Comments
+are only loaded when tag reading is enabled (the default); passing
+`tags=False` leaves the container empty.
+
 ### Magic Header Detection
 
 By default, tinytag will determine the file type by 1. checking the file name

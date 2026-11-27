@@ -16,7 +16,7 @@ from sys import stdout
 from unittest import skipIf, TestCase
 
 from tinytag import ParseError, TinyTagException, UnsupportedFormatError
-from tinytag import Image, Images, OtherFields, OtherImages, TinyTag
+from tinytag import Image, Images, Comment, Comments, OtherFields, OtherImages, TinyTag
 from tinytag.tinytag import _ID3, _MPEG, _Ogg, _Wave, _Flac, _Wma, _MP4, _Aiff
 
 TYPE_CHECKING = False
@@ -2653,7 +2653,7 @@ class TestAll(TestCase):
                 results = {
                     key: val for key, val in tag.__dict__.items()
                     if not key.startswith('_') and key != 'filename'
-                    and val is not None and not isinstance(val, Images)
+                    and val is not None and not isinstance(val, (Images, Comments))
                 }
                 self.compare_tag(results, expected)
 
@@ -2668,7 +2668,7 @@ class TestAll(TestCase):
                 results = {
                     key: val for key, val in tag.__dict__.items()
                     if not key.startswith('_') and key != 'filename'
-                    and val is not None and not isinstance(val, Images)
+                    and val is not None and not isinstance(val, (Images, Comments))
                 }
                 filtered_expected = {
                     key: val for key, val in expected.items()
@@ -2693,7 +2693,7 @@ class TestAll(TestCase):
                 results = {
                     key: val for key, val in tag.__dict__.items()
                     if not key.startswith('_') and key != 'filename'
-                    and val is not None and not isinstance(val, Images)
+                    and val is not None and not isinstance(val, (Images, Comments))
                     and not isinstance(val, OtherFields)
                 }
                 filtered_expected = {
@@ -2905,7 +2905,8 @@ class TestAll(TestCase):
             vars_str
         )
         self.assertIn(
-            "'other': {'artist': ['artist 2', 'artist 3'], "
+            "'comments': Comments([]), 'other': {'artist': "
+            "['artist 2', 'artist 3'], "
             "'album': ['album 2'], 'genre': ['genre 2'], "
             "'url': ['https://example.com'], 'track': ['2', '3'], "
             "'disc_total': ['2', '3'], 'disc': ['2', '3'], "
@@ -2974,3 +2975,188 @@ class TestAll(TestCase):
             "\\x00\\x01\\x01\\x00\\x00\\x02\\xa0lcm..', "
             "mime_type='image/jpeg', description='some image ë')]}"
         )
+
+
+def _synchsafe_int(value: int) -> bytes:
+    return bytes((
+        (value >> 21) & 0x7F, (value >> 14) & 0x7F,
+        (value >> 7) & 0x7F, value & 0x7F))
+
+
+def _id3_tag(major: int,
+             frames: list[bytes],
+             declared_size: int | None = None) -> BytesIO:
+    body = b''.join(frames)
+    size = _synchsafe_int(
+        declared_size if declared_size is not None else len(body))
+    return BytesIO(b'ID3' + bytes((major, 0, 0)) + size + body)
+
+
+def _id3_frame(major: int,
+               frame_id: bytes,
+               content: bytes,
+               declared_size: int | None = None) -> bytes:
+    size = declared_size if declared_size is not None else len(content)
+    if major == 2:
+        return frame_id + size.to_bytes(3, 'big') + content
+    if major == 4:
+        return frame_id + _synchsafe_int(size) + b'\x00\x00' + content
+    return frame_id + size.to_bytes(4, 'big') + b'\x00\x00' + content
+
+
+class TestComments(TestCase):
+    # pylint: disable=too-many-public-methods
+
+    EXPECTED_V23_V24 = [
+        Comment('eng', '', 'English comment without description', 'COMM'),
+        Comment('jpn', '', '日本語のコメント', 'COMM'),
+        Comment('eng', 'Production Notes', 'Recorded in Studio A', 'COMM'),
+        Comment('eng', 'Production Notes',
+                'Duplicate production note', 'COMM'),
+        Comment('eng', 'Mixing Notes',
+                'Mixed on an analog console', 'COMM'),
+        Comment('jpn', '', '日本語の UTF-16BE コメント', 'COMM'),
+        Comment('eng', '', 'English comment without description', 'COMM'),
+    ]
+    EXPECTED_V22 = [
+        Comment(comment.language, comment.description, comment.text, 'COM')
+        for comment in EXPECTED_V23_V24
+    ]
+
+    def _check_fixed_samples(self, filename: str,
+                             expected: list[Comment]) -> None:
+        tag = TinyTag.get(os.path.join(SAMPLE_FOLDER, filename),
+                          duration=False)
+        # Original frame order, same-language/different-description and
+        # duplicate frames are all retained
+        self.assertEqual(tag.comments.all, expected)
+        self.assertEqual(len(tag.comments), len(expected))
+        self.assertEqual(list(tag.comments), expected)
+        self.assertEqual(tag.comments[0], expected[0])
+        # Querying by language (case-insensitive) and description
+        self.assertEqual(
+            tag.comments.get(language='JPN'),
+            [expected[1], expected[5]])
+        self.assertEqual(
+            tag.comments.get('eng', 'Production Notes'),
+            [expected[2], expected[3]])
+        self.assertEqual(
+            tag.comments.get(description='Mixing Notes'), [expected[4]])
+        self.assertEqual(tag.comments.get('deu'), [])
+        # Legacy flat fields stay compatible
+        self.assertEqual(
+            tag.comment, 'English comment without description')
+        self.assertEqual(
+            tag.other['comment'],
+            ['日本語のコメント', '日本語の UTF-16BE コメント'])
+        self.assertEqual(
+            tag.other['production notes'],
+            ['Recorded in Studio A', 'Duplicate production note'])
+        self.assertEqual(
+            tag.other['mixing notes'], ['Mixed on an analog console'])
+        # Structured comments do not leak into the flat dict
+        self.assertNotIn('comments', tag.as_dict())
+
+    def test_comment_variants_v23(self) -> None:
+        self._check_fixed_samples(
+            'id3_comments_v23.mp3', self.EXPECTED_V23_V24)
+
+    def test_comment_variants_v24(self) -> None:
+        self._check_fixed_samples(
+            'id3_comments_v24.mp3', self.EXPECTED_V23_V24)
+
+    def test_comment_variants_v22(self) -> None:
+        self._check_fixed_samples(
+            'id3_comments_v22.mp3', self.EXPECTED_V22)
+
+    def test_comments_not_loaded_without_tags(self) -> None:
+        filename = os.path.join(SAMPLE_FOLDER, 'id3_comments_v23.mp3')
+        tag = TinyTag.get(filename, tags=False, duration=True)
+        self.assertEqual(len(tag.comments), 0)
+        self.assertIsNone(tag.comment)
+        self.assertEqual(dict(tag.other), {})
+
+    def test_bad_language_code(self) -> None:
+        frame = _id3_frame(3, b'COMM', b'\x00x\x002\x00good text')
+        tag = TinyTag.get(file_obj=_id3_tag(3, [frame]), duration=False)
+        self.assertEqual(
+            tag.comments.all,
+            [Comment('', '', 'good text', 'COMM')])
+        # Same for an ID3v2.2 COM frame with UTF-16 content
+        frame22 = _id3_frame(
+            2, b'COM', b'\x01###\x00\x00\xff\xfeH\x00i\x00\x00\x00')
+        tag22 = TinyTag.get(file_obj=_id3_tag(2, [frame22]), duration=False)
+        self.assertEqual(
+            tag22.comments.all, [Comment('', '', 'Hi', 'COM')])
+
+    def test_missing_separator(self) -> None:
+        # No terminator at all: whole payload becomes the text
+        frame = _id3_frame(3, b'COMM', b'\x00engjust text no nulls')
+        tag = TinyTag.get(file_obj=_id3_tag(3, [frame]), duration=False)
+        self.assertEqual(
+            tag.comments.all,
+            [Comment('eng', '', 'just text no nulls', 'COMM')])
+        self.assertEqual(tag.comment, 'just text no nulls')
+
+    def test_truncated_utf16(self) -> None:
+        # Odd byte count and no double-byte terminator
+        frame = _id3_frame(3, b'COMM', b'\x01eng\xff\xfeA\x00B')
+        tag = TinyTag.get(file_obj=_id3_tag(3, [frame]), duration=False)
+        self.assertEqual(
+            tag.comments.all, [Comment('eng', '', 'A', 'COMM')])
+        # Descriptor intact, text truncated without terminator
+        frame = _id3_frame(
+            3, b'COMM', b'\x01eng\xff\xfeD\x00\x00\x00\xff\xfeT\x00')
+        tag = TinyTag.get(file_obj=_id3_tag(3, [frame]), duration=False)
+        self.assertEqual(
+            tag.comments.all, [Comment('eng', 'D', 'T', 'COMM')])
+
+    def test_out_of_bounds_frame(self) -> None:
+        good_frame = _id3_frame(3, b'COMM', b'\x00eng\x00kept text')
+        bad_frame = _id3_frame(
+            3, b'COMM', b'\x00eng\x00dropped', declared_size=9999)
+        # The bad frame claims more bytes than the tag contains; parsing
+        # stops, but the preceding valid frame survives
+        tag = TinyTag.get(
+            file_obj=_id3_tag(
+                3, [good_frame, bad_frame],
+                declared_size=len(good_frame) + 10),
+            duration=False)
+        self.assertEqual(
+            tag.comments.all,
+            [Comment('eng', '', 'kept text', 'COMM')])
+        self.assertEqual(tag.comment, 'kept text')
+
+    def test_short_comment_frame(self) -> None:
+        good_frame = _id3_frame(3, b'COMM', b'\x00eng\x00kept text')
+        short_frame = _id3_frame(3, b'COMM', b'\x00en')
+        tag = TinyTag.get(
+            file_obj=_id3_tag(3, [short_frame, good_frame]), duration=False)
+        self.assertEqual(
+            tag.comments.all,
+            [Comment('eng', '', 'kept text', 'COMM')])
+
+    def test_comment_container_equality_and_repr(self) -> None:
+        comments = Comments()
+        comment = Comment('eng', 'desc', 'text', 'COMM')
+        comments._add(comment)  # pylint: disable=protected-access
+        other = Comments()
+        other._add(comment)  # pylint: disable=protected-access
+        self.assertEqual(comments, other)
+        self.assertEqual(comments, [comment])
+        empty = Comments()
+        self.assertEqual(empty, [])
+        self.assertNotEqual(empty, [comment])
+        self.assertEqual(
+            repr(comment),
+            "Comment(language='eng', description='desc', text='text', "
+            "frame_id='COMM')")
+        self.assertIn('Comment', repr(comments))
+
+    def test_empty_comment_container(self) -> None:
+        tag = TinyTag.get(
+            os.path.join(SAMPLE_FOLDER, 'empty.ogg'), duration=False)
+        self.assertIsInstance(tag.comments, Comments)
+        self.assertEqual(len(tag.comments), 0)
+        self.assertEqual(tag.comments.all, [])
+        self.assertEqual(list(tag.comments), [])

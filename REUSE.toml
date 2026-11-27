@@ -1,0 +1,6 @@
+version = 1
+
+[[annotations]]
+path = ["build-scripts/*"]
+SPDX-FileCopyrightText = "2026 tinytag Contributors"
+SPDX-License-Identifier = "MIT"
